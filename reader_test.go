@@ -17,7 +17,7 @@ import (
 
 func TestReader(t *testing.T) {
 	buf := bytes.NewBufferString("Testbuffer")
-	ar, err := readahead.NewReaderSize(buf, 4, 10000)
+	ar, err := readahead.New(buf, readahead.NumBuffers(4), readahead.BufferSizeBytes(10000))
 	if err != nil {
 		t.Fatal("error when creating:", err)
 	}
@@ -55,7 +55,7 @@ func TestReader(t *testing.T) {
 
 	// Test Close without reading everything
 	buf = bytes.NewBuffer(make([]byte, 50000))
-	ar, err = readahead.NewReaderSize(buf, 4, 100)
+	ar, err = readahead.New(buf, readahead.NumBuffers(4), readahead.BufferSizeBytes(100))
 	if err != nil {
 		t.Fatal("error when creating:", err)
 	}
@@ -83,7 +83,7 @@ func makeBuffers(n, size int) [][]byte {
 func TestReaderBuffer(t *testing.T) {
 	buf := bytes.NewBufferString("Testbuffer")
 
-	ar, err := readahead.NewReaderBuffer(buf, makeBuffers(4, 10000))
+	ar, err := readahead.New(buf, readahead.CustomBuffers(makeBuffers(4, 10000)))
 	if err != nil {
 		t.Fatal("error when creating:", err)
 	}
@@ -122,7 +122,7 @@ func TestReaderBuffer(t *testing.T) {
 	// Test Close without reading everything
 	buf = bytes.NewBuffer(make([]byte, 50000))
 
-	ar, err = readahead.NewReaderBuffer(buf, makeBuffers(4, 100))
+	ar, err = readahead.New(buf, readahead.CustomBuffers(makeBuffers(4, 100)))
 	if err != nil {
 		t.Fatal("error when creating:", err)
 	}
@@ -186,18 +186,23 @@ func TestSeeker(t *testing.T) {
 			buf.Write(testBytes)
 		}
 		control := newControl(i)
-		ar, err := readahead.NewReadSeekerSize(buf, i, 11*i)
+		arReader, err := readahead.New(buf, readahead.NumBuffers(i), readahead.BufferSizeBytes(11*i))
 		if _, ok := control.(io.Seeker); ok {
 			t.Fatal("created reader implements seeking without underlying reader support")
 		}
 		if err != nil {
 			t.Fatal("error when creating:", err)
 		}
+		// Type assert to get seeker
+		ar, ok := arReader.(io.Seeker)
+		if !ok {
+			t.Fatal("expected reader to implement io.Seeker")
+		}
 		dstSize := 3 * i
 		dst := make([]byte, dstSize)
 		controlDst := make([]byte, dstSize)
 		control.Read(controlDst)
-		n, err := ar.Read(dst)
+		n, err := arReader.Read(dst)
 		if err != nil {
 			t.Fatal("error when reading:", err)
 		}
@@ -218,7 +223,7 @@ func TestSeeker(t *testing.T) {
 		control = newControl(i)
 		control.Read(make([]byte, 1)) //Emulate seeking to offset 1 from beginning
 		control.Read(controlDst)
-		n, err = ar.Read(dst)
+		n, err = arReader.Read(dst)
 		if err != nil {
 			t.Fatal("error when reading:", err)
 		}
@@ -249,7 +254,7 @@ func TestSeeker(t *testing.T) {
 		}
 		control.Read(make([]byte, offset)) //Emulate seeking to offset from current pos
 		control.Read(controlDst)
-		n, err = ar.Read(dst)
+		n, err = arReader.Read(dst)
 		if err != nil {
 			t.Fatal("error when reading:", err)
 		}
@@ -271,7 +276,7 @@ func TestSeeker(t *testing.T) {
 		}
 		control.Read(make([]byte, offset)) //Emulate seeking to offset from current pos
 		control.Read(controlDst)
-		n, err = ar.Read(dst)
+		n, err = arReader.Read(dst)
 		if err != nil {
 			t.Fatal("error when reading:", err)
 		}
@@ -292,7 +297,7 @@ func TestSeeker(t *testing.T) {
 		}
 		control.Read(make([]byte, length-1)) //Emulate seeking to offset -1 from the end
 		control.Read(controlDst)
-		n, err = ar.Read(dst)
+		n, err = arReader.Read(dst)
 		if err != nil {
 			t.Fatal("error when reading:", err)
 		}
@@ -303,7 +308,7 @@ func TestSeeker(t *testing.T) {
 			t.Fatal("seeker and control reader mismatch")
 		}
 
-		n, err = ar.Read(dst)
+		n, err = arReader.Read(dst)
 		if err != io.EOF {
 			t.Fatal("expected io.EOF, got", err)
 		}
@@ -327,7 +332,7 @@ func (t *testCloser) Close() error {
 func TestReadCloser(t *testing.T) {
 	buf := bytes.NewBufferString("Testbuffer")
 	cl := &testCloser{Reader: buf}
-	ar, err := readahead.NewReadCloserSize(cl, 4, 10000)
+	ar, err := readahead.New(cl, readahead.NumBuffers(4), readahead.BufferSizeBytes(10000))
 	if err != nil {
 		t.Fatal("error when creating:", err)
 	}
@@ -368,7 +373,7 @@ func TestReadCloser(t *testing.T) {
 	// Test Close without reading everything
 	buf = bytes.NewBuffer(make([]byte, 50000))
 	cl = &testCloser{Reader: buf}
-	ar = readahead.NewReadCloser(cl)
+	ar, _ = readahead.New(cl)
 	err = ar.Close()
 	if err != nil {
 		t.Fatal("error when closing:", err)
@@ -378,7 +383,7 @@ func TestReadCloser(t *testing.T) {
 	}
 	// Test error forwarding
 	cl = &testCloser{Reader: buf, onClose: errors.New("an error")}
-	ar = readahead.NewReadCloser(cl)
+	ar, _ = readahead.New(cl)
 	err = ar.Close()
 	if err != cl.onClose {
 		t.Fatal("want error when closing, got", err)
@@ -388,7 +393,7 @@ func TestReadCloser(t *testing.T) {
 	}
 	// Test multiple closes
 	cl = &testCloser{Reader: buf}
-	ar = readahead.NewReadCloser(cl)
+	ar, _ = readahead.New(cl)
 	err = ar.Close()
 	if err != nil {
 		t.Fatal("error when closing:", err)
@@ -405,7 +410,7 @@ func TestReadCloser(t *testing.T) {
 func TestReadCloserBuffer(t *testing.T) {
 	buf := bytes.NewBufferString("Testbuffer")
 	cl := &testCloser{Reader: buf}
-	ar, err := readahead.NewReadCloserBuffer(cl, makeBuffers(4, 10000))
+	ar, err := readahead.New(cl, readahead.CustomBuffers(makeBuffers(4, 10000)))
 	if err != nil {
 		t.Fatal("error when creating:", err)
 	}
@@ -446,7 +451,7 @@ func TestReadCloserBuffer(t *testing.T) {
 	// Test Close without reading everything
 	buf = bytes.NewBuffer(make([]byte, 50000))
 	cl = &testCloser{Reader: buf}
-	ar, _ = readahead.NewReadCloserBuffer(cl, makeBuffers(4, 1<<20))
+	ar, _ = readahead.New(cl, readahead.CustomBuffers(makeBuffers(4, 1<<20)))
 	err = ar.Close()
 	if err != nil {
 		t.Fatal("error when closing:", err)
@@ -456,7 +461,7 @@ func TestReadCloserBuffer(t *testing.T) {
 	}
 	// Test error forwarding
 	cl = &testCloser{Reader: buf, onClose: errors.New("an error")}
-	ar, _ = readahead.NewReadCloserBuffer(cl, makeBuffers(4, 1<<20))
+	ar, _ = readahead.New(cl, readahead.CustomBuffers(makeBuffers(4, 1<<20)))
 	err = ar.Close()
 	if err != cl.onClose {
 		t.Fatal("want error when closing, got", err)
@@ -466,7 +471,7 @@ func TestReadCloserBuffer(t *testing.T) {
 	}
 	// Test multiple closes
 	cl = &testCloser{Reader: buf}
-	ar, _ = readahead.NewReadCloserBuffer(cl, makeBuffers(4, 1<<20))
+	ar, _ = readahead.New(cl, readahead.CustomBuffers(makeBuffers(4, 1<<20)))
 	err = ar.Close()
 	if err != nil {
 		t.Fatal("error when closing:", err)
@@ -482,7 +487,7 @@ func TestReadCloserBuffer(t *testing.T) {
 
 func TestWriteTo(t *testing.T) {
 	buf := bytes.NewBufferString("Testbuffer")
-	ar, err := readahead.NewReaderSize(buf, 4, 10000)
+	ar, err := readahead.New(buf, readahead.NumBuffers(4), readahead.BufferSizeBytes(10000))
 	if err != nil {
 		t.Fatal("error when creating:", err)
 	}
@@ -520,12 +525,18 @@ func TestWriteTo(t *testing.T) {
 }
 
 func TestNilReader(t *testing.T) {
-	ar := readahead.NewReader(nil)
+	ar, err := readahead.New(nil)
+	if err == nil {
+		t.Fatal("expected error for nil reader")
+	}
 	if ar != nil {
 		t.Fatalf("expected a nil, got %#v", ar)
 	}
 	buf := bytes.NewBufferString("Testbuffer")
-	ar = readahead.NewReader(buf)
+	ar, err = readahead.New(buf)
+	if err != nil {
+		t.Fatal("unexpected error:", err)
+	}
 	if ar == nil {
 		t.Fatalf("got nil when expecting object")
 	}
@@ -533,28 +544,28 @@ func TestNilReader(t *testing.T) {
 
 func TestReaderErrors(t *testing.T) {
 	// test nil reader
-	_, err := readahead.NewReaderSize(nil, 4, 10000)
+	_, err := readahead.New(nil, readahead.NumBuffers(4), readahead.BufferSizeBytes(10000))
 	if err == nil {
 		t.Fatal("expected error when creating, but got nil")
 	}
 
 	// invalid buffer number
 	buf := ioutil.NopCloser(bytes.NewBufferString("Testbuffer"))
-	_, err = readahead.NewReaderSize(buf, 0, 10000)
+	_, err = readahead.New(buf, readahead.NumBuffers(0), readahead.BufferSizeBytes(10000))
 	if err == nil {
 		t.Fatal("expected error when creating, but got nil")
 	}
-	_, err = readahead.NewReaderSize(buf, -1, 10000)
+	_, err = readahead.New(buf, readahead.NumBuffers(-1), readahead.BufferSizeBytes(10000))
 	if err == nil {
 		t.Fatal("expected error when creating, but got nil")
 	}
 
 	// invalid buffer size
-	_, err = readahead.NewReaderSize(buf, 4, 0)
+	_, err = readahead.New(buf, readahead.NumBuffers(4), readahead.BufferSizeBytes(0))
 	if err == nil {
 		t.Fatal("expected error when creating, but got nil")
 	}
-	_, err = readahead.NewReaderSize(buf, 4, -1)
+	_, err = readahead.New(buf, readahead.NumBuffers(4), readahead.BufferSizeBytes(-1))
 	if err == nil {
 		t.Fatal("expected error when creating, but got nil")
 	}
@@ -605,7 +616,7 @@ func TestReaderPanic(t *testing.T) {
 	r := dummyReader{readFN: func(dst []byte) (int, error) {
 		panic("some underlying panic")
 	}}
-	reader := readahead.NewReader(r)
+	reader, _ := readahead.New(r)
 	defer reader.Close()
 
 	// Copy the content to dst
@@ -628,7 +639,7 @@ func TestReaderLatePanic(t *testing.T) {
 		n++
 		return len(dst), nil
 	}}
-	reader := readahead.NewReader(r)
+	reader, _ := readahead.New(r)
 	defer reader.Close()
 
 	// Copy the content to dst
@@ -657,7 +668,7 @@ func TestReaderLateError(t *testing.T) {
 		n++
 		return len(dst), nil
 	}}
-	reader := readahead.NewReader(r)
+	reader, _ := readahead.New(r)
 	defer reader.Close()
 
 	// Copy the content to dst
@@ -716,7 +727,7 @@ func TestReaderSizes(t *testing.T) {
 						bufsize := bufsizes[k]
 						read := readmaker.fn(strings.NewReader(text))
 						buf := bufio.NewReaderSize(read, bufsize)
-						ar, _ := readahead.NewReaderSize(buf, l, 100)
+						ar, _ := readahead.New(buf, readahead.NumBuffers(l), readahead.BufferSizeBytes(100))
 						s := bufreader.fn(ar)
 						// "timeout" expects the Reader to recover, asyncReader does not.
 						if s != text && readmaker.name != "timeout" {
@@ -757,7 +768,7 @@ func TestReaderWriteTo(t *testing.T) {
 						bufsize := bufsizes[k]
 						read := readmaker.fn(strings.NewReader(text))
 						buf := bufio.NewReaderSize(read, bufsize)
-						ar, _ := readahead.NewReaderSize(buf, l, 100)
+						ar, _ := readahead.New(buf, readahead.NumBuffers(l), readahead.BufferSizeBytes(100))
 						dst := &bytes.Buffer{}
 						wt := ar.(io.WriterTo)
 						_, err := wt.WriteTo(dst)
@@ -781,17 +792,46 @@ func TestReaderWriteTo(t *testing.T) {
 	}
 }
 
+func TestConcurrentClose(t *testing.T) {
+	buf := bytes.NewBuffer(make([]byte, 1<<20))
+	ar, err := readahead.New(buf)
+	if err != nil {
+		t.Fatal("error when creating:", err)
+	}
+
+	// Multiple goroutines calling Close concurrently should be safe
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ar.Close()
+		}()
+	}
+	wg.Wait()
+
+	// All subsequent Close calls should return the same error
+	err1 := ar.Close()
+	err2 := ar.Close()
+	if (err1 == nil) != (err2 == nil) {
+		t.Fatal("Close should return consistent errors")
+	}
+}
+
 func Example() {
 	// Buf is our input.
 	buf := bytes.NewBufferString("Example data")
 
 	// Create a Reader with default settings
-	reader := readahead.NewReader(buf)
+	reader, err := readahead.New(buf)
+	if err != nil {
+		panic("error when creating: " + err.Error())
+	}
 	defer reader.Close()
 
 	// Copy the content to dst
 	var dst = &bytes.Buffer{}
-	_, err := io.Copy(dst, reader)
+	_, err = io.Copy(dst, reader)
 	if err != nil {
 		panic("error when reading: " + err.Error())
 	}

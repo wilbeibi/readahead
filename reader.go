@@ -1,13 +1,29 @@
 // Copyright (c) 2015 Klaus Post, released under MIT License. See LICENSE file.
 
-// Package readahead will do asynchronous read-ahead from an input io.Reader
-// and make the data available as an io.Reader.
+// Package readahead provides asynchronous read-ahead buffering for io.Reader.
 //
-// This should be fully transparent, except that once an error
-// has been returned from the Reader, it will not recover.
+// Basic usage:
 //
-// The readahead object also fulfills the io.WriterTo interface, which
-// is likely to speed up copies.
+//	r, err := readahead.New(file)
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
+//	defer r.Close()
+//	io.Copy(w, r)
+//
+// This uses defaults: 4 buffers of 1MB each.
+//
+// Custom configuration:
+//
+//	r, err := readahead.New(file,
+//	    readahead.NumBuffers(8),
+//	    readahead.BufferSizeBytes(4<<20),
+//	)
+//
+// The reader automatically preserves io.Closer and io.Seeker capabilities
+// of the underlying reader. Close is safe to call concurrently and multiple
+// times. Seeking discards buffered data and is not recommended for
+// random-access patterns.
 //
 // Package home: https://github.com/klauspost/readahead
 package readahead
@@ -16,15 +32,75 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 )
 
 const (
-	// DefaultBuffers is the default number of buffers used.
-	DefaultBuffers = 4
-
-	// DefaultBufferSize is the default buffer size, 1 MB.
-	DefaultBufferSize = 1 << 20
+	defaultNumBuffers      = 4
+	defaultBufferSizeBytes = 1 << 20 // 1 MB
 )
+
+// Option configures a readahead reader.
+type Option func(*config)
+
+// config holds the configuration for a readahead reader.
+type config struct {
+	numBuffers      int
+	bufferSizeBytes int
+	customBuffers   [][]byte
+}
+
+// validate returns an error if the configuration is invalid.
+func (c *config) validate() error {
+	if len(c.customBuffers) > 0 {
+		// Custom buffers mode
+		if len(c.customBuffers[0]) == 0 {
+			return errors.New("readahead: zero-size buffer")
+		}
+		sz := len(c.customBuffers[0])
+		for i, buf := range c.customBuffers[1:] {
+			if len(buf) != sz {
+				return fmt.Errorf("readahead: buffer %d has size %d, expected %d", i+1, len(buf), sz)
+			}
+		}
+		return nil
+	}
+
+	if c.numBuffers <= 0 {
+		return fmt.Errorf("readahead: invalid number of buffers: %d", c.numBuffers)
+	}
+	if c.bufferSizeBytes <= 0 {
+		return fmt.Errorf("readahead: invalid buffer size: %d bytes", c.bufferSizeBytes)
+	}
+	return nil
+}
+
+// NumBuffers returns an Option that sets the number of readahead buffers.
+// The default is 4. More buffers use more memory but provide smoother
+// readahead for bursty readers.
+func NumBuffers(n int) Option {
+	return func(c *config) {
+		c.numBuffers = n
+	}
+}
+
+// BufferSizeBytes returns an Option that sets the size of each buffer in bytes.
+// The default is 1MB (1<<20). Larger buffers reduce system call overhead
+// but increase memory usage.
+func BufferSizeBytes(sizeBytes int) Option {
+	return func(c *config) {
+		c.bufferSizeBytes = sizeBytes
+	}
+}
+
+// CustomBuffers returns an Option that provides pre-allocated buffers.
+// All buffers must be the same size. Buffers can be reused after Close.
+// When this option is used, NumBuffers and BufferSizeBytes options are ignored.
+func CustomBuffers(buffers [][]byte) Option {
+	return func(c *config) {
+		c.customBuffers = buffers
+	}
+}
 
 type seekable struct {
 	*reader
@@ -36,246 +112,80 @@ type ReadSeekCloser interface {
 }
 
 type reader struct {
-	in      io.Reader     // Input reader
-	closer  io.Closer     // Optional closer
-	ready   chan *buffer  // Buffers ready to be handed to the reader
-	reuse   chan *buffer  // Buffers to reuse for input reading
-	exit    chan struct{} // Closes when finished
-	buffers int           // Number of buffers
-	size    int           // Size of each buffer
-	err     error         // If an error has occurred it is here
-	cur     *buffer       // Current buffer being served
-	exited  chan struct{} // Channel is closed been the async reader shuts down
-	bufs    [][]byte
+	in        io.Reader     // Input reader
+	closer    io.Closer     // Optional closer
+	ready     chan *buffer  // Buffers ready to be handed to the reader
+	reuse     chan *buffer  // Buffers to reuse for input reading
+	exit      chan struct{} // Closes when finished
+	buffers   int           // Number of buffers
+	size      int           // Size of each buffer
+	err       error         // If an error has occurred it is here
+	cur       *buffer       // Current buffer being served
+	exited    chan struct{} // Channel is closed been the async reader shuts down
+	bufs      [][]byte
+	closeOnce sync.Once     // Ensures Close is called only once
+	closeErr  error         // Error from closing the underlying reader
 }
 
-// NewReader returns a reader that will asynchronously read from
-// the supplied reader into 4 buffers of 1MB each.
+// New wraps rd with asynchronous readahead buffering.
 //
-// It will start reading from the input at once, maybe even before this
-// function has returned.
+// Reading begins immediately in a background goroutine.
+// The returned io.ReadCloser must be closed to release resources.
 //
-// The input can be read from the returned reader.
-// When done use Close() to release the buffers.
-// If a reader supporting the io.Seeker is given,
-// the returned reader will also support it.
-func NewReader(rd io.Reader) io.ReadCloser {
+// If rd implements io.Closer, Close closes both the readahead reader and rd.
+// If rd implements io.Seeker, the returned reader also implements io.Seeker.
+//
+// Without options, uses defaults (4 buffers of 1MB each):
+//
+//	r, err := readahead.New(file)
+//
+// With options:
+//
+//	r, err := readahead.New(file,
+//	    readahead.NumBuffers(8),
+//	    readahead.BufferSizeBytes(4<<20),
+//	)
+func New(rd io.Reader, options ...Option) (io.ReadCloser, error) {
 	if rd == nil {
-		return nil
+		return nil, errors.New("readahead: nil reader")
 	}
 
-	ret, err := NewReaderSize(rd, DefaultBuffers, DefaultBufferSize)
-
-	// Should not be possible to trigger from other packages.
-	if err != nil {
-		panic("unexpected error:" + err.Error())
-	}
-	return ret
-}
-
-// NewReadCloser returns a reader that will asynchronously read from
-// the supplied reader into 4 buffers of 1MB each.
-//
-// It will start reading from the input at once, maybe even before this
-// function has returned.
-//
-// The input can be read from the returned reader.
-// When done use Close() to release the buffers,
-// which will also close the supplied closer.
-// If a reader supporting the io.Seeker is given,
-// the returned reader will also support it.
-func NewReadCloser(rd io.ReadCloser) io.ReadCloser {
-	if rd == nil {
-		return nil
+	// Start with defaults
+	cfg := config{
+		numBuffers:      defaultNumBuffers,
+		bufferSizeBytes: defaultBufferSizeBytes,
 	}
 
-	ret, err := NewReadCloserSize(rd, DefaultBuffers, DefaultBufferSize)
-
-	// Should not be possible to trigger from other packages.
-	if err != nil {
-		panic("unexpected error:" + err.Error())
+	// Apply options
+	for _, option := range options {
+		option(&cfg)
 	}
-	return ret
-}
 
-// NewReadSeeker returns a reader that will asynchronously read from
-// the supplied reader into 4 buffers of 1MB each.
-//
-// It will start reading from the input at once, maybe even before this
-// function has returned.
-//
-// The input can be read and seeked from the returned reader.
-// When done use Close() to release the buffers.
-func NewReadSeeker(rd io.ReadSeeker) ReadSeekCloser {
-	//Not checking for result as the input interface guarantees it's seekable
-	res, _ := NewReader(rd).(ReadSeekCloser)
-	return res
-}
+	// Validate after all options applied
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
 
-// NewReadSeekCloser returns a reader that will asynchronously read from
-// the supplied reader into 4 buffers of 1MB each.
-//
-// It will start reading from the input at once, maybe even before this
-// function has returned.
-//
-// The input can be read and seeked from the returned reader.
-// When done use Close() to release the buffers,
-// which will also close the supplied closer.
-func NewReadSeekCloser(rd ReadSeekCloser) ReadSeekCloser {
-	// Not checking for result as the input interface guarantees it's seekable
-	res, _ := NewReadCloser(rd).(ReadSeekCloser)
-	return res
-}
+	r := &reader{}
 
-// NewReaderSize returns a reader with a custom number of buffers and size.
-// buffers is the number of queued buffers and size is the size of each
-// buffer in bytes.
-func NewReaderSize(rd io.Reader, buffers, size int) (res io.ReadCloser, err error) {
-	if size <= 0 {
-		return nil, fmt.Errorf("buffer size too small")
+	// Auto-detect and preserve closer
+	if rc, ok := rd.(io.Closer); ok {
+		r.closer = rc
 	}
-	if buffers <= 0 {
-		return nil, fmt.Errorf("number of buffers too small")
+
+	// Initialize
+	if len(cfg.customBuffers) > 0 {
+		r.initBuffers(rd, cfg.customBuffers, len(cfg.customBuffers[0]))
+	} else {
+		r.init(rd, cfg.numBuffers, cfg.bufferSizeBytes)
 	}
-	if rd == nil {
-		return nil, fmt.Errorf("nil input reader supplied")
-	}
-	a := &reader{}
+
+	// Return seekable wrapper if needed
 	if _, ok := rd.(io.Seeker); ok {
-		res = &seekable{a}
-	} else {
-		res = a
-	}
-	a.init(rd, buffers, size)
-	return
-}
-
-// NewReaderBuffer returns a reader with a custom number of buffers and size.
-// All buffers must be the same size.
-// Buffers can be reused after Close has been called.
-func NewReaderBuffer(rd io.Reader, buffers [][]byte) (res io.ReadCloser, err error) {
-	if len(buffers) == 0 {
-		return nil, fmt.Errorf("number of buffers too small")
-	}
-	sz := 0
-	for _, buf := range buffers {
-		if len(buf) == 0 {
-			return nil, fmt.Errorf("zero size buffer sent")
-		}
-		if sz == 0 {
-			sz = len(buf)
-		}
-		if sz != len(buf) {
-			return nil, fmt.Errorf("buffers should have similar size")
-		}
-	}
-	if rd == nil {
-		return nil, fmt.Errorf("nil input reader supplied")
-	}
-	a := &reader{}
-	if _, ok := rd.(io.Seeker); ok {
-		res = &seekable{a}
-	} else {
-		res = a
-	}
-	a.initBuffers(rd, buffers, sz)
-
-	return
-}
-
-// NewReadCloserSize returns a reader with a custom number of buffers and size.
-// buffers is the number of queued buffers and size is the size of each
-// buffer in bytes.
-func NewReadCloserSize(rc io.ReadCloser, buffers, size int) (res io.ReadCloser, err error) {
-	if size <= 0 {
-		return nil, fmt.Errorf("buffer size too small")
-	}
-	if buffers <= 0 {
-		return nil, fmt.Errorf("number of buffers too small")
-	}
-	if rc == nil {
-		return nil, fmt.Errorf("nil input reader supplied")
-	}
-	a := &reader{closer: rc}
-	if _, ok := rc.(io.Seeker); ok {
-		res = &seekable{a}
-	} else {
-		res = a
-	}
-	a.init(rc, buffers, size)
-	return
-}
-
-// NewReadCloserBuffer returns a reader with a custom number of buffers and size.
-// All buffers must be the same size.
-// Buffers can be reused after Close has been called.
-func NewReadCloserBuffer(rc io.ReadCloser, buffers [][]byte) (res io.ReadCloser, err error) {
-	if len(buffers) == 0 {
-		return nil, fmt.Errorf("number of buffers too small")
-	}
-	sz := 0
-	for _, buf := range buffers {
-		if len(buf) == 0 {
-			return nil, fmt.Errorf("zero size buffer sent")
-		}
-		if sz == 0 {
-			sz = len(buf)
-		}
-		if sz != len(buf) {
-			return nil, fmt.Errorf("buffers should have similar size")
-		}
+		return &seekable{r}, nil
 	}
 
-	if rc == nil {
-		return nil, fmt.Errorf("nil input reader supplied")
-	}
-	a := &reader{closer: rc}
-	if _, ok := rc.(io.Seeker); ok {
-		res = &seekable{a}
-	} else {
-		res = a
-	}
-	a.initBuffers(rc, buffers, sz)
-	return
-}
-
-// NewReadSeekerSize returns a reader with a custom number of buffers and size.
-// buffers is the number of queued buffers and size is the size of each
-// buffer in bytes.
-func NewReadSeekerSize(rd io.ReadSeeker, buffers, size int) (res ReadSeekCloser, err error) {
-	reader, err := NewReaderSize(rd, buffers, size)
-	if err != nil {
-		return nil, err
-	}
-	//Not checking for result as the input interface guarantees it's seekable
-	res, _ = reader.(ReadSeekCloser)
-	return
-}
-
-// NewReadSeekCloserSize returns a reader with a custom number of buffers and size.
-// buffers is the number of queued buffers and size is the size of each
-// buffer in bytes.
-func NewReadSeekCloserSize(rd ReadSeekCloser, buffers, size int) (res ReadSeekCloser, err error) {
-	reader, err := NewReadCloserSize(rd, buffers, size)
-	if err != nil {
-		return nil, err
-	}
-	//Not checking for result as the input interface guarantees it's seekable
-	res, _ = reader.(ReadSeekCloser)
-	return
-}
-
-// NewReadSeekCloserBuffer returns a reader with a custom number of buffers and size.
-// All buffers must be the same size.
-// Buffers can be reused after Close has been called.
-func NewReadSeekCloserBuffer(rd ReadSeekCloser, buffers [][]byte) (res ReadSeekCloser, err error) {
-	reader, err := NewReadCloserBuffer(rd, buffers)
-	if err != nil {
-		return nil, err
-	}
-	//Not checking for result as the input interface guarantees it's seekable
-	res, _ = reader.(ReadSeekCloser)
-	return
+	return r, nil
 }
 
 // initialize the reader
@@ -451,22 +361,27 @@ func (a *reader) WriteTo(w io.Writer) (n int64, err error) {
 	}
 }
 
-// Close will ensure that the underlying async reader is shut down.
-// It will also close the input supplied on newAsyncReader.
+// Close stops the background reader and closes the underlying reader
+// if it implements io.Closer. Close is safe to call concurrently and
+// multiple times.
 func (a *reader) Close() (err error) {
-	select {
-	case <-a.exited:
-	case a.exit <- struct{}{}:
-		<-a.exited
-	}
-	if a.closer != nil {
-		// Only call once
-		c := a.closer
-		a.closer = nil
-		return c.Close()
-	}
-	a.err = errors.New("readahead: read after Close")
-	return nil
+	a.closeOnce.Do(func() {
+		// Signal the background goroutine to stop
+		select {
+		case <-a.exited:
+		case a.exit <- struct{}{}:
+			<-a.exited
+		}
+
+		// Close the underlying reader if present
+		if a.closer != nil {
+			a.closeErr = a.closer.Close()
+		}
+
+		// Mark as closed for any subsequent Read calls
+		a.err = errors.New("readahead: read after Close")
+	})
+	return a.closeErr
 }
 
 // Internal buffer representing a single read.
